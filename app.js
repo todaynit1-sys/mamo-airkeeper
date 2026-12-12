@@ -425,7 +425,7 @@ function speakText(t){
    .replace(/(\d+)~(\d+)/g,"$1에서 $2").replace(/[():]/g,", ").replace(/\s{2,}/g," ").replace(/^[ ,]+|[ ,]+$/g,"");
 }
 var VOICE={on:true,mode:"rec",v:null,ok:("speechSynthesis" in window)}, AU=new Audio(); AU.preload="none";
-function stopVoice(){ try{AU.onended=null;AU.pause();}catch(e){} if(VOICE.ok) speechSynthesis.cancel(); }
+function stopVoice(){ try{AU.onended=null;AU.onerror=null;AU.pause();}catch(e){} if(VOICE.ok) speechSynthesis.cancel(); }
 function pickVoice(){ if(!VOICE.ok) return; var vs=speechSynthesis.getVoices().filter(function(v){return /^ko/i.test(v.lang);});
   if(!vs.length) return; var pref=[/natural/i,/sunhi|injoon|hyunsu|seoyeon/i,/yuna|유나|siri/i,/google/i,/premium|enhanced/i];
   for(var i=0;i<pref.length;i++){ var f=vs.filter(function(v){return pref[i].test(v.name);}); if(f.length){VOICE.v=f[0];return;} }
@@ -453,19 +453,50 @@ function xpShow(i){
 function xpNextChunk(){
   XP.ci++; var tok=XP.tok;
   if(XP.ci>=XP.chunks.length){ XP.chEnd=performance.now()+700; XP.waitEnd=true; return; }
-  XP.waitEnd=false; var t=XP.chunks[XP.ci]; setSub(t);
-  if(VOICE.mode==="rec"&&AUD[t]){
-    var fin=false; function nx(){ if(fin||tok!==XP.tok||!XP.play) return; fin=true; setTimeout(function(){ if(tok===XP.tok&&XP.play) xpNextChunk(); },220); }
-    XP.timerChunk=false; XP.chEnd=performance.now()+chunkDur(t)*2.2+2500;
-    AU.onended=nx; AU.src=AUD[t];
-    var pr=AU.play(); if(pr&&pr.catch) pr.catch(function(){ if(tok!==XP.tok) return; XP.timerChunk=true; XP.chEnd=performance.now()+chunkDur(t);toast("음성을 불러오지 못했습니다. 인터넷 연결을 확인하세요."); });
-  } else if(VOICE.mode==="dev"&&VOICE.ok&&VOICE.v){
-    var u=new SpeechSynthesisUtterance(speakText(t)); u.lang="ko-KR"; u.voice=VOICE.v; u.rate=0.97; u.pitch=1;
-    var done=false; function next(){ if(done||tok!==XP.tok||!XP.play) return; done=true; setTimeout(function(){ if(tok===XP.tok&&XP.play) xpNextChunk(); },250); }
-    u.onend=next; u.onerror=function(){ XP.chEnd=performance.now()+chunkDur(t); XP.timerChunk=true; };
-    XP.timerChunk=false; XP.chEnd=performance.now()+chunkDur(t)*2.2+2000; // 안전장치
+  XP.waitEnd=false;
+  var index=XP.ci, t=XP.chunks[index], duration=chunkDur(t);
+  setSub(t);
+  function current(){return tok===XP.tok&&index===XP.ci&&XP.play;}
+  function captionOnly(){
+    if(!current()) return;
+    XP.timerChunk=true;
+    XP.chEnd=performance.now()+duration;
+  }
+  function advance(){
+    if(!current()) return;
+    setTimeout(function(){if(current()) xpNextChunk();},220);
+  }
+  function deviceVoice(){
+    if(!VOICE.ok||!VOICE.v||!t) return false;
+    var u=new SpeechSynthesisUtterance(speakText(t));
+    u.lang="ko-KR"; u.voice=VOICE.v; u.rate=0.97; u.pitch=1;
+    u.onend=advance;
+    u.onerror=captionOnly;
+    XP.timerChunk=false;
+    XP.chEnd=performance.now()+duration*2.2+2000;
     speechSynthesis.speak(u);
-  } else { XP.timerChunk=true; XP.chEnd=performance.now()+chunkDur(t); }
+    return true;
+  }
+  if(VOICE.mode==="rec"&&AUD[t]){
+    var settled=false;
+    function finishRecording(){if(!settled&&current()){settled=true;advance();}}
+    function recordingFailed(){
+      if(settled||!current()) return;
+      settled=true;
+      AU.onended=null; AU.onerror=null; AU.pause();
+      if(!deviceVoice()) captionOnly();
+      if(!XP.warnedAudio){
+        XP.warnedAudio=true;
+        toast(XP.timerChunk?"녹음 음성을 불러오지 못해 자막만 표시합니다.":"녹음 음성을 불러오지 못해 기기 음성으로 읽습니다.");
+      }
+    }
+    XP.timerChunk=false; XP.chEnd=performance.now()+duration*2.2+2500;
+    AU.onended=finishRecording; AU.onerror=recordingFailed; AU.src=AUD[t];
+    try{var play=AU.play(); if(play&&play.catch) play.catch(recordingFailed);}
+    catch(e){recordingFailed();}
+  } else if(VOICE.mode==="off"||!deviceVoice()){
+    captionOnly();
+  }
 }
 function xpPlayIcon(){var b=$("xpPlay");b.innerHTML=XP.ended?ICR:(XP.play?ICZ:ICP);b.setAttribute("aria-label",XP.ended?"처음부터":(XP.play?"일시정지":"재생"));$("xp").classList.toggle("paused",!XP.play);
   var vb=$("xpVoice"); if(vb){ var on=VOICE.mode!=="off"; vb.setAttribute("aria-pressed",on); vb.disabled=false; vb.hidden=false;
@@ -481,7 +512,7 @@ function xpTick(now){
   XP.raf=requestAnimationFrame(xpTick);
 }
 function xpOpen(id){
-  var ex=EX[id]; if(!ex) return; XP.ex=ex; XP.play=true;
+  var ex=EX[id]; if(!ex) return; XP.ex=ex; XP.play=true; XP.warnedAudio=false;
   $("xpT").textContent=ex.title; $("xpS").textContent=ex.sub;
   $("xpBars").innerHTML=ex.shots.map(function(){return '<i><b></b></i>';}).join("");
   modalOpen("xp","xpClose");
